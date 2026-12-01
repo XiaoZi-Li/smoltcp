@@ -1,5 +1,8 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![deny(unsafe_code)]
+// Registry dependencies normally receive Cargo's lint cap. Keep the existing
+// feature-dependent warnings non-fatal when this fixed version is a local patch.
+#![allow(unused_imports, unused_variables, unused_mut, dead_code)]
 
 //! The _smoltcp_ library is built in a layered structure, with the layers corresponding
 //! to the levels of API abstraction. Only the highest layers would be used by a typical

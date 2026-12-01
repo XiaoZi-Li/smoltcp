@@ -496,6 +496,8 @@ pub struct Socket<'a> {
     remote_last_ack: Option<TcpSeqNumber>,
     /// The last window length sent.
     remote_last_win: u16,
+    /// The greatest receive-window right edge advertised on this connection.
+    remote_max_win_end: Option<TcpSeqNumber>,
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
@@ -589,6 +591,7 @@ impl<'a> Socket<'a> {
             remote_last_seq: TcpSeqNumber::default(),
             remote_last_ack: None,
             remote_last_win: 0,
+            remote_max_win_end: None,
             remote_win_len: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
             remote_win_scale: None,
@@ -749,6 +752,22 @@ impl<'a> Socket<'a> {
         u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
+    fn update_max_window_end(
+        max_window_end: &mut Option<TcpSeqNumber>,
+        repr: &TcpRepr,
+        shift: u8,
+    ) {
+        if let Some(ack_number) = repr.ack_number {
+            let shift = if repr.control == TcpControl::Syn {
+                0
+            } else {
+                shift
+            };
+            let window_end = ack_number + ((repr.window_len as usize) << shift);
+            *max_window_end = Some(max_window_end.map_or(window_end, |end| end.max(window_end)));
+        }
+    }
+
     /// Return the last window field value, including scaling according to RFC 1323.
     ///
     /// Used in internal calculations as well as packet generation.
@@ -763,7 +782,9 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        // An earlier advertisement can admit bytes beyond the latest scaled edge.
+        let last_win_end = last_ack + last_win;
+        let last_win_adjusted = last_win_end.max(next_ack) - next_ack;
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -903,6 +924,7 @@ impl<'a> Socket<'a> {
         self.remote_last_seq = TcpSeqNumber::default();
         self.remote_last_ack = None;
         self.remote_last_win = 0;
+        self.remote_max_win_end = None;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
@@ -1463,6 +1485,11 @@ impl<'a> Socket<'a> {
         // segments, is right-shifted by [advertised scale value] bits[...]
         reply_repr.window_len = self.scaled_window();
         self.remote_last_win = reply_repr.window_len;
+        Self::update_max_window_end(
+            &mut self.remote_max_win_end,
+            &reply_repr,
+            self.remote_win_shift,
+        );
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
@@ -1676,11 +1703,18 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = if let Some(last_ack) = self.remote_last_ack {
+        // RFC 7323 section 2.4: "The receiver MUST honor, as in window, any
+        // segment that would have been in window for any <ACK> sent by the
+        // receiver." Scaling can round a later advertised right edge down.
+        let last_window_end = self.remote_last_ack.map_or(window_start, |last_ack| {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
-        } else {
-            window_start
-        };
+        });
+        let window_end = self
+            .remote_max_win_end
+            .map_or(last_window_end, |end| end.max(last_window_end));
+        // Previously promised space remains available as the application reads;
+        // never admit data beyond the physical receive-buffer right edge.
+        let window_end = window_end.min(self.remote_seq_no + self.rx_buffer.capacity());
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -1826,6 +1860,7 @@ impl<'a> Socket<'a> {
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
                 self.tuple = None;
+                self.remote_max_win_end = None;
                 self.set_state(State::Listen);
                 return None;
             }
@@ -1856,6 +1891,7 @@ impl<'a> Socket<'a> {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
                 });
+                self.remote_max_win_end = None;
                 self.local_seq_no = Self::random_seq_no(cx);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
@@ -2121,6 +2157,8 @@ impl<'a> Socket<'a> {
         if self.remote_win_len == 0
             && !self.tx_buffer.is_empty()
             && (self.timer.is_idle() || ack_len > 0)
+            // In-flight data is handled by the retransmission timer.
+            && self.remote_last_seq == self.local_seq_no
         {
             let delay = self.rtte.retransmission_timeout();
             tcp_trace!("starting zero-window-probe timer for t+{}", delay);
@@ -2399,14 +2437,18 @@ impl<'a> Socket<'a> {
             // to be sent again.
             self.remote_last_seq = self.local_seq_no;
 
-            // Clear the `should_retransmit` state. If we can't retransmit right
-            // now for whatever reason (like zero window), this avoids an
-            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
-            // can't actually do anything.
-            self.timer.set_for_idle(cx.now(), self.keep_alive);
-
-            // Inform RTTE, so that it can avoid bogus measurements.
+            // In 0.13.1 this also backs off RTO; use the new delay for persist.
             self.rtte.on_retransmit();
+
+            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+                // Keep probing if retransmission is blocked by the receive window.
+                let delay = self.rtte.retransmission_timeout();
+                tcp_trace!("starting zero-window-probe timer for t+{}", delay);
+                self.timer.set_for_zero_window_probe(cx.now(), delay);
+            } else {
+                // Clear the expired timer to avoid an immediate polling loop.
+                self.timer.set_for_idle(cx.now(), self.keep_alive);
+            }
 
             // Inform the congestion controller that we're retransmitting.
             self.congestion_controller
@@ -2617,6 +2659,11 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, (ip_repr, repr))?;
+        Self::update_max_window_end(
+            &mut self.remote_max_win_end,
+            &repr,
+            self.remote_win_shift,
+        );
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -6652,7 +6699,7 @@ mod test {
     }
 
     #[test]
-    fn test_fast_retransmit_zero_window() {
+    fn test_fast_retransmit_zero_window_does_not_loop() {
         let mut s = socket_established();
 
         send!(s, time 1000, TcpRepr {
@@ -6663,7 +6710,7 @@ mod test {
 
         s.send_slice(b"abc").unwrap();
 
-        recv!(s, time 0, Ok(TcpRepr {
+        recv!(s, time 1000, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"abc"[..],
@@ -6684,13 +6731,24 @@ mod test {
         send!(s, time 1050, TcpRepr {
             seq_number: REMOTE_SEQ + 1,
             ack_number: Some(LOCAL_SEQ + 1),
-            window_len: 0, // boom
+            ..SEND_TEMPL
+        });
+        // A window update is not a duplicate ACK; trigger fast retransmit first.
+        send!(s, time 1050, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 0,
             ..SEND_TEMPL
         });
 
-        // even though we're in "fast retransmit", we shouldn't
-        // force-send anything because the remote's window is full.
-        recv_nothing!(s);
+        // 0.13.1 waits for the window to reopen or for a probe instead of sending
+        // through a closed window. The expired fast-retransmit timer must not spin.
+        recv_nothing!(s, time 1050);
+        recv_nothing!(s, time 1051);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(3050))
+        );
     }
 
     #[test]
@@ -7719,6 +7777,158 @@ mod test {
                 payload: &b"b"[..],
                 ..RECV_TEMPL
             }]
+        );
+    }
+
+    // Backported from smoltcp bfe5f95404c0f2d0fb26836183869ad7a5d90295.
+    #[test]
+    fn test_zero_window_reopens_inflight_data() {
+        // Cover a same-millisecond reopen and a reopen after RTO has expired.
+        for reopen_at in [100, 2000] {
+            let mut s = socket_established();
+            s.remote_mss = 6;
+
+            s.send_slice(b"abcdef012345").unwrap();
+            recv!(s, time 0, Ok(TcpRepr {
+                control:    TcpControl::None,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"abcdef"[..],
+                ..RECV_TEMPL
+            }), exact);
+            recv!(s, time 0, Ok(TcpRepr {
+                control:    TcpControl::Psh,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"012345"[..],
+                ..RECV_TEMPL
+            }), exact);
+
+            // Only the first segment is acknowledged when the window closes.
+            send!(s, time 100, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len: 0,
+                ..SEND_TEMPL
+            });
+            assert_eq!(
+                s.socket.poll_at(&mut s.cx),
+                PollAt::Time(Instant::from_millis(1100))
+            );
+
+            if reopen_at > 1100 {
+                recv_nothing!(s, time 1099);
+                recv_nothing!(s, time 1100);
+                // RTO has rewound the send cursor; persist must still wake us.
+                assert_eq!(
+                    s.socket.poll_at(&mut s.cx),
+                    PollAt::Time(Instant::from_millis(3100))
+                );
+            }
+
+            send!(s, time reopen_at, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                window_len: 64,
+                ..SEND_TEMPL
+            });
+
+            let retransmit_at = if reopen_at < 1100 {
+                // Reopening must preserve the RTO for the unacknowledged segment.
+                assert_eq!(
+                    s.socket.poll_at(&mut s.cx),
+                    PollAt::Time(Instant::from_millis(1100))
+                );
+                recv_nothing!(s, time 1099);
+                1100
+            } else {
+                assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+                reopen_at
+            };
+            recv!(s, time retransmit_at, Ok(TcpRepr {
+                control:    TcpControl::Psh,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"012345"[..],
+                ..RECV_TEMPL
+            }), exact);
+            assert_eq!(
+                s.socket.poll_at(&mut s.cx),
+                PollAt::Time(Instant::from_millis(retransmit_at + 2000))
+            );
+        }
+    }
+
+    #[test]
+    fn test_zero_window_probe_after_rto() {
+        let mut s = socket_established();
+
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            control:    TcpControl::Psh,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }), exact);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(1000))
+        );
+
+        // Close the window without acknowledging the transmitted data.
+        send!(s, time 600, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 0,
+            ..SEND_TEMPL
+        });
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(1000))
+        );
+
+        recv_nothing!(s, time 999);
+        recv_nothing!(s, time 1000);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(3000))
+        );
+
+        // Persist must probe and back off while the receive window stays closed.
+        recv!(s, time 3000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"a"[..],
+            ..RECV_TEMPL
+        }), exact);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(7000))
+        );
+        recv!(s, time 7000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"a"[..],
+            ..RECV_TEMPL
+        }), exact);
+
+        send!(s, time 8000, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 64,
+            ..SEND_TEMPL
+        });
+        recv!(s, time 8000, Ok(TcpRepr {
+            control:    TcpControl::Psh,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }), exact);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(10000))
         );
     }
 
@@ -8998,5 +9208,234 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[cfg(feature = "proto-ipv4")]
+    mod large_frame {
+        use super::*;
+
+        // ax-net uses a 1500-byte IP MTU (1460-byte TCP MSS), two 256-KiB
+        // socket buffers, and a 921600-byte image. Keep the geometry here;
+        // router integration tests use ax-net's actual constants as well.
+        const SOCKET_CAPACITY: usize = 256 * 1024;
+        const FRAME_LEN: usize = 921_600;
+        const TAIL_START: usize = FRAME_LEN - 5260;
+        const MSS: usize = 1460;
+
+        #[derive(Debug)]
+        struct Segment {
+            seq: TcpSeqNumber,
+            ack: Option<TcpSeqNumber>,
+            len: usize,
+            window: u16,
+        }
+
+        fn sockets() -> (TestSocket, TestSocket) {
+            let mut sender =
+                socket_established_with_buffer_sizes(SOCKET_CAPACITY, SOCKET_CAPACITY);
+            let mut receiver =
+                socket_established_with_buffer_sizes(SOCKET_CAPACITY, SOCKET_CAPACITY);
+            receiver.tuple = Some(Tuple {
+                local: REMOTE_END,
+                remote: LOCAL_END,
+            });
+            receiver.local_seq_no = REMOTE_SEQ + 1;
+            receiver.remote_last_seq = REMOTE_SEQ + 1;
+            receiver.remote_seq_no = LOCAL_SEQ + 1;
+            receiver.remote_last_ack = Some(LOCAL_SEQ + 1);
+            let mut addresses = heapless::Vec::<IpCidr, IFACE_MAX_ADDR_COUNT>::new();
+            addresses.push(IpCidr::new(REMOTE_ADDR.into(), 24)).unwrap();
+            receiver.cx.set_ip_addrs(addresses);
+            for socket in [&mut sender, &mut receiver] {
+                socket.remote_mss = MSS;
+                socket.remote_win_len = SOCKET_CAPACITY;
+                socket.remote_win_scale = Some(socket.remote_win_shift);
+                socket.remote_last_win = socket.scaled_window();
+            }
+            (sender, receiver)
+        }
+
+        fn forward(
+            source: &mut TestSocket,
+            destination: &mut TestSocket,
+            now: Instant,
+        ) -> Option<Segment> {
+            source.cx.set_now(now);
+            destination.cx.set_now(now);
+            let mut segment = None;
+            let mut reply = None;
+            source
+                .socket
+                .dispatch(&mut source.cx, |_, (ip, tcp)| {
+                    assert!(tcp.payload.len() <= MSS);
+                    segment = Some(Segment {
+                        seq: tcp.seq_number,
+                        ack: tcp.ack_number,
+                        len: tcp.payload.len(),
+                        window: tcp.window_len,
+                    });
+                    assert!(destination.socket.accepts(&mut destination.cx, &ip, &tcp));
+                    let old_len = destination.recv_queue();
+                    reply = destination.socket.process(&mut destination.cx, &ip, &tcp);
+                    assert_eq!(
+                        destination.recv_queue(),
+                        old_len + tcp.payload.len(),
+                        "in-order payload rejected at {now:?}: {segment:?}"
+                    );
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+            if let Some((ip, tcp)) = reply {
+                assert!(source.socket.accepts(&mut source.cx, &ip, &tcp));
+                assert!(source.socket.process(&mut source.cx, &ip, &tcp).is_none());
+            }
+            segment
+        }
+
+        #[test]
+        fn frame_window_reopens_without_retransmission() {
+            let frame: Vec<u8> = (0..FRAME_LEN).map(|offset| (offset % 251) as u8).collect();
+            // Exercise full writes, an MSS at a time, the observed tail length,
+            // and a full router-sized burst. No packet loss is injected.
+            let batches = [
+                (FRAME_LEN, SOCKET_CAPACITY, 64),
+                (MSS, MSS, 1),
+                (5260, 64 * 1024, 4),
+                (64 * 1024, 5260, 64),
+            ];
+            for (write_batch, read_batch, packet_batch) in batches {
+                for tick_us in [1, 1000] {
+                    for ack_delay in [None, Some(ACK_DELAY_DEFAULT)] {
+                        for nagle in [false, true] {
+                            let case = (
+                                write_batch,
+                                read_batch,
+                                packet_batch,
+                                tick_us,
+                                ack_delay,
+                                nagle,
+                            );
+                            let (mut sender, mut receiver) = sockets();
+                            sender.set_nagle_enabled(nagle);
+                            sender.set_ack_delay(ack_delay);
+                            receiver.set_ack_delay(ack_delay);
+                            let mut now = if tick_us == 1 {
+                                Instant::from_micros(123_456_789)
+                            } else {
+                                Instant::from_millis(123_456)
+                            };
+                            let start = now;
+                            let mut queued = 0;
+                            let mut consumed = 0;
+                            let mut next_seq = LOCAL_SEQ + 1;
+                            let mut reopened = false;
+                            let mut last_data_at = now;
+
+                            while consumed != FRAME_LEN || sender.send_queue() != 0 {
+                                assert!(
+                                    now - start < Duration::from_secs(1),
+                                    "frame stalled: case={case:?} queued={queued} consumed={consumed} \
+                                     tail={} wnd={} snd_una={} snd_nxt={} timer={:?} ack_timer={:?}",
+                                    FRAME_LEN - consumed,
+                                    sender.remote_win_len,
+                                    sender.local_seq_no,
+                                    sender.remote_last_seq,
+                                    sender.timer,
+                                    receiver.ack_delay_timer,
+                                );
+                                let mut progress = false;
+                                if queued != FRAME_LEN {
+                                    let end = (queued + write_batch).min(FRAME_LEN);
+                                    let count = sender.send_slice(&frame[queued..end]).unwrap();
+                                    queued += count;
+                                    progress |= count != 0;
+                                }
+                                for _ in 0..packet_batch {
+                                    if let Some(segment) = forward(&mut sender, &mut receiver, now) {
+                                        progress = true;
+                                        if segment.len != 0 {
+                                            assert_eq!(
+                                                segment.seq, next_seq,
+                                                "unexpected retransmission: {case:?}"
+                                            );
+                                            next_seq += segment.len;
+                                            last_data_at = now;
+                                        }
+                                    }
+                                    progress |= forward(&mut receiver, &mut sender, now).is_some();
+                                }
+
+                                // First exhaust the actual receive buffer. Reading immediately
+                                // after the zero-window ACK must emit an acceptable same-clock
+                                // update and cancel persist, without relying on delayed ACK.
+                                let opening = !reopened && sender.remote_win_len == 0;
+                                if (reopened || opening) && receiver.can_recv() {
+                                    let count = receiver
+                                        .recv(|bytes| {
+                                            let boundary = if consumed < TAIL_START {
+                                                TAIL_START
+                                            } else {
+                                                FRAME_LEN
+                                            };
+                                            let count = read_batch
+                                                .min(bytes.len())
+                                                .min(boundary - consumed);
+                                            assert_eq!(
+                                                &bytes[..count],
+                                                &frame[consumed..consumed + count]
+                                            );
+                                            (count, count)
+                                        })
+                                        .unwrap();
+                                    consumed += count;
+                                    progress |= count != 0;
+                                    if opening {
+                                        let update = forward(&mut receiver, &mut sender, now)
+                                            .expect("a zero window must reopen in the same clock tick");
+                                        assert_eq!(update.seq, REMOTE_SEQ + 1);
+                                        assert_eq!(update.ack, Some(next_seq));
+                                        assert!(update.window > 0);
+                                        assert!(
+                                            sender.remote_win_len > 0,
+                                            "window update rejected: {case:?}"
+                                        );
+                                        assert!(!sender.timer.is_zero_window_probe());
+                                        reopened = true;
+                                    }
+                                }
+                                assert_eq!(sender.rtte.rto_count, 0, "RTO fired: {case:?}");
+                                if next_seq != LOCAL_SEQ + 1 + FRAME_LEN {
+                                    assert!(
+                                        now - last_data_at
+                                            <= Duration::from_millis(20)
+                                                + Duration::from_micros(2 * tick_us),
+                                        "data gap exceeded delayed ACK: {case:?}, tail={} timer={:?}",
+                                        FRAME_LEN - consumed,
+                                        sender.timer,
+                                    );
+                                }
+
+                                let next_tick = now + Duration::from_micros(tick_us);
+                                now = if progress {
+                                    next_tick
+                                } else {
+                                    let sender_at = sender.socket.poll_at(&mut sender.cx);
+                                    let receiver_at = receiver.socket.poll_at(&mut receiver.cx);
+                                    match sender_at.min(receiver_at) {
+                                        PollAt::Time(deadline) => deadline.max(next_tick),
+                                        _ => next_tick,
+                                    }
+                                };
+                            }
+                            assert!(
+                                reopened,
+                                "the scenario never exhausted the window: {case:?}"
+                            );
+                            assert_eq!(next_seq, LOCAL_SEQ + 1 + FRAME_LEN);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
