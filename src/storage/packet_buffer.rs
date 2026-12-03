@@ -43,6 +43,9 @@ impl<H> PacketMetadata<H> {
 pub struct PacketBuffer<'a, H: 'a> {
     metadata_ring: RingBuffer<'a, PacketMetadata<H>>,
     payload_ring: RingBuffer<'a, u8>,
+    /// Logical limit on queued payload bytes. The physical ring keeps its
+    /// allocated capacity; this only controls admission.
+    payload_limit: usize,
 }
 
 impl<'a, H> PacketBuffer<'a, H> {
@@ -55,10 +58,28 @@ impl<'a, H> PacketBuffer<'a, H> {
         MS: Into<ManagedSlice<'a, PacketMetadata<H>>>,
         PS: Into<ManagedSlice<'a, u8>>,
     {
+        let metadata_ring = RingBuffer::new(metadata_storage);
+        let payload_ring = RingBuffer::new(payload_storage);
+        let payload_limit = payload_ring.capacity();
         PacketBuffer {
-            metadata_ring: RingBuffer::new(metadata_storage),
-            payload_ring: RingBuffer::new(payload_storage),
+            metadata_ring,
+            payload_ring,
+            payload_limit,
         }
+    }
+
+    /// Restricts how many payload bytes may be queued at once.
+    ///
+    /// Lowering the limit below the currently queued byte count is allowed:
+    /// existing packets can still be dequeued, but no new packet is admitted
+    /// until the queued bytes fall back below the limit.
+    pub fn set_payload_limit(&mut self, limit: usize) {
+        self.payload_limit = limit.min(self.payload_ring.capacity());
+    }
+
+    /// Returns the current logical payload limit.
+    pub fn payload_limit(&self) -> usize {
+        self.payload_limit
     }
 
     /// Query whether the buffer is empty.
@@ -78,7 +99,10 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// return a reference to its payload, or return `Err(Full)`
     /// if the buffer is full.
     pub fn enqueue(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
-        if self.payload_ring.capacity() < size || self.metadata_ring.is_full() {
+        if self.payload_ring.capacity() < size
+            || self.metadata_ring.is_full()
+            || self.payload_bytes_count() + size > self.payload_limit
+        {
             return Err(Full);
         }
 
@@ -128,7 +152,10 @@ impl<'a, H> PacketBuffer<'a, H> {
     where
         F: FnOnce(&'b mut [u8]) -> usize,
     {
-        if self.payload_ring.capacity() < max_size || self.metadata_ring.is_full() {
+        if self.payload_ring.capacity() < max_size
+            || self.metadata_ring.is_full()
+            || self.payload_bytes_count() + max_size > self.payload_limit
+        {
             return Err(Full);
         }
 

@@ -330,6 +330,19 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_capacity()
     }
 
+    /// Restricts how many payload bytes may be queued for receive.
+    ///
+    /// Existing packets stay readable after the limit is lowered; new packets
+    /// are rejected until the queued bytes fall back below the limit.
+    pub fn set_recv_limit(&mut self, limit: usize) {
+        self.rx_buffer.set_payload_limit(limit);
+    }
+
+    /// Return the current logical receive limit.
+    pub fn recv_limit(&self) -> usize {
+        self.rx_buffer.payload_limit()
+    }
+
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn payload_send_capacity(&self) -> usize {
